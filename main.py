@@ -10,6 +10,11 @@ import requests
 
 from scanner import detect_completed_setup
 
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
 TIMEFRAME = os.getenv("TIMEFRAME", "1h")
 OHLCV_LIMIT = int(os.getenv("OHLCV_LIMIT", "1000"))
 
@@ -18,18 +23,24 @@ STATE_FILE = Path("state.json")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Bybit is the priority. Binance runs independently.
-EXCHANGE_IDS = ["bybit", "binanceusdm"]
+EXCHANGE_NAME = "BYBIT"
 
+
+# =====================================================
+# DUPLICATE PROTECTION
+# =====================================================
 
 def load_state():
+
     if not STATE_FILE.exists():
         return {"alerted": [], "last_run": None}
 
     try:
         state = json.loads(STATE_FILE.read_text())
+
         if not isinstance(state.get("alerted"), list):
             state["alerted"] = []
+
         return state
 
     except (json.JSONDecodeError, OSError):
@@ -37,12 +48,22 @@ def load_state():
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, indent=2))
 
+    STATE_FILE.write_text(
+        json.dumps(state, indent=2)
+    )
+
+
+# =====================================================
+# TELEGRAM
+# =====================================================
 
 def send_telegram(message):
+
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        raise RuntimeError("Missing Telegram secrets.")
+        raise RuntimeError(
+            "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID."
+        )
 
     url = (
         f"https://api.telegram.org/"
@@ -64,36 +85,37 @@ def send_telegram(message):
     payload = response.json()
 
     if not payload.get("ok"):
-        raise RuntimeError(f"Telegram error: {payload}")
+        raise RuntimeError(
+            f"Telegram API error: {payload}"
+        )
 
 
-def get_exchange(exchange_id):
+# =====================================================
+# BYBIT CONNECTION
+# =====================================================
 
-    if exchange_id == "bybit":
-        exchange = ccxt.bybit({
-            "enableRateLimit": True,
-            "timeout": 30000,
-            "options": {
-                "defaultType": "swap",
-            },
-        })
+def get_exchange():
 
-    elif exchange_id == "binanceusdm":
-        exchange = ccxt.binanceusdm({
-            "enableRateLimit": True,
-            "timeout": 30000,
-            "options": {
-                "defaultType": "future",
-            },
-        })
+    exchange = ccxt.bybit({
+        "enableRateLimit": True,
+        "timeout": 30000,
+        "options": {
+            "defaultType": "swap",
+        },
+    })
 
-    else:
-        raise ValueError(f"Unsupported exchange: {exchange_id}")
+    print("Connecting to Bybit...")
 
     exchange.load_markets()
 
+    print("BYBIT CONNECTION SUCCESSFUL.")
+
     return exchange
 
+
+# =====================================================
+# USDT PERPETUAL MARKET SELECTION
+# =====================================================
 
 def eligible_symbols(exchange):
 
@@ -108,10 +130,15 @@ def eligible_symbols(exchange):
             and market.get("quote") == "USDT"
             and market.get("settle") == "USDT"
         ):
+
             symbols.append(symbol)
 
     return sorted(set(symbols))
 
+
+# =====================================================
+# OHLCV DATA
+# =====================================================
 
 def fetch_frame(exchange, symbol):
 
@@ -136,25 +163,35 @@ def fetch_frame(exchange, symbol):
         ],
     )
 
-    # Ignore currently forming candle.
+    # Exclude the currently forming candle.
     frame = frame.iloc[:-1].reset_index(drop=True)
+
+    if len(frame) < 260:
+        return None
 
     return frame
 
 
-def format_alert(signal, exchange_id):
+# =====================================================
+# ALERT MESSAGE
+# =====================================================
+
+def format_alert(signal):
 
     d = signal.details
 
     return (
         "🎯 FINAL SUPPORT ALERT\n\n"
-        f"Exchange: {exchange_id.upper()}\n"
+
+        f"Exchange: BYBIT\n"
         f"Pair: {signal.symbol}\n"
         f"Timeframe: {signal.timeframe}\n"
+
         f"Saved support: {signal.support:.12g}\n"
         f"Touch candle low: {signal.touch_price:.12g}\n\n"
 
         "PATTERN CONFIRMATION\n"
+
         "✅ Initial bearish EMA structure\n"
         "✅ First Golden Cross\n"
         "✅ First subsequent Death Cross\n"
@@ -172,35 +209,60 @@ def format_alert(signal, exchange_id):
     )
 
 
-def scan_exchange(exchange_id, state):
+# =====================================================
+# BYBIT SCANNER
+# =====================================================
+
+def scan_bybit():
+
+    state = load_state()
 
     alerted = set(state.get("alerted", []))
 
-    print(f"\nConnecting to {exchange_id.upper()}...")
-
     exchange = None
+
+    found = 0
+    errors = 0
+    processed = 0
 
     try:
 
-        exchange = get_exchange(exchange_id)
+        exchange = get_exchange()
 
         symbols = eligible_symbols(exchange)
 
-        print(
-            f"{exchange_id.upper()} CONNECTION OK"
-        )
+        print("\n" + "=" * 50)
+        print("BYBIT USDT PERPETUAL SCANNER")
+        print("=" * 50)
 
         print(
             f"Eligible USDT perpetual pairs: {len(symbols)}"
         )
 
         if not symbols:
-            raise RuntimeError("No eligible USDT perpetual markets found.")
+            raise RuntimeError(
+                "No eligible Bybit USDT perpetual markets found."
+            )
 
-        found = 0
-        errors = 0
-        processed = 0
+        # Test real candle access before full scanning.
+        test_symbol = symbols[0]
 
+        print(f"\nTesting candle access: {test_symbol}")
+
+        test_rows = exchange.fetch_ohlcv(
+            test_symbol,
+            timeframe=TIMEFRAME,
+            limit=300,
+        )
+
+        if not test_rows or len(test_rows) < 260:
+            raise RuntimeError(
+                "Bybit connection worked, but test candle data was insufficient."
+            )
+
+        print("BYBIT CANDLE DATA TEST PASSED.")
+
+        # Full market scan.
         for number, symbol in enumerate(symbols, start=1):
 
             try:
@@ -220,25 +282,23 @@ def scan_exchange(exchange_id, state):
 
                 if signal:
 
-                    # Exchange-specific duplicate protection.
                     alert_key = (
-                        f"{exchange_id}:{signal.setup_key}"
+                        f"bybit:{signal.setup_key}"
                     )
 
-                    # Also recognize keys saved by the old scanner.
                     if (
                         alert_key in alerted
                         or signal.setup_key in alerted
                     ):
+
                         print(
-                            f"DUPLICATE SUPPRESSED: "
-                            f"{exchange_id} {symbol}"
+                            f"DUPLICATE SUPPRESSED: {symbol}"
                         )
 
                     else:
 
                         send_telegram(
-                            format_alert(signal, exchange_id)
+                            format_alert(signal)
                         )
 
                         alerted.add(alert_key)
@@ -250,8 +310,8 @@ def scan_exchange(exchange_id, state):
                         found += 1
 
                         print(
-                            f"ALERT SENT: {exchange_id} "
-                            f"{symbol} support={signal.support}"
+                            f"ALERT SENT: {symbol} "
+                            f"support={signal.support}"
                         )
 
             except Exception as exc:
@@ -259,7 +319,7 @@ def scan_exchange(exchange_id, state):
                 errors += 1
 
                 print(
-                    f"ERROR {exchange_id} {symbol}: "
+                    f"ERROR {symbol}: "
                     f"{type(exc).__name__}: {exc}"
                 )
 
@@ -268,29 +328,24 @@ def scan_exchange(exchange_id, state):
             if number % 50 == 0:
 
                 print(
-                    f"{exchange_id.upper()} Progress: "
-                    f"{number}/{len(symbols)}"
+                    f"Progress: {number}/{len(symbols)}"
                 )
 
         state["alerted"] = sorted(alerted)
 
+        state["last_run"] = int(time.time())
+
         save_state(state)
 
-        print(f"\n{exchange_id.upper()} SCAN COMPLETE")
+        print("\n" + "=" * 50)
+        print("BYBIT SCAN COMPLETE")
+        print("=" * 50)
+
         print(f"Pairs with sufficient candles: {processed}")
         print(f"New alerts: {found}")
         print(f"Pair errors: {errors}")
 
-        return True
-
-    except Exception as exc:
-
-        print(
-            f"\n{exchange_id.upper()} CONNECTION/SCAN FAILED: "
-            f"{type(exc).__name__}: {exc}"
-        )
-
-        return False
+        print("\nBYBIT SCAN COMPLETED SUCCESSFULLY.")
 
     finally:
 
@@ -302,52 +357,21 @@ def scan_exchange(exchange_id, state):
                 pass
 
 
+# =====================================================
+# MAIN
+# =====================================================
+
 def main():
 
-    print("=" * 55)
-    print("AUTOMATIC CRYPTO PATTERN SCANNER")
-    print("=" * 55)
+    print("=" * 50)
+    print("AUTOMATIC BYBIT PATTERN SCANNER")
+    print("=" * 50)
 
+    print(f"Exchange: {EXCHANGE_NAME}")
     print(f"Timeframe: {TIMEFRAME}")
     print(f"OHLCV limit: {OHLCV_LIMIT}")
 
-    state = load_state()
-
-    results = {}
-
-    # Each exchange runs independently.
-    for exchange_id in EXCHANGE_IDS:
-
-        results[exchange_id] = scan_exchange(
-            exchange_id,
-            state,
-        )
-
-    state["last_run"] = int(time.time())
-
-    save_state(state)
-
-    print("\n" + "=" * 55)
-    print("FINAL EXCHANGE RESULTS")
-
-    for exchange_id, success in results.items():
-
-        print(
-            f"{exchange_id.upper()}: "
-            f"{'CONNECTED / SCANNED' if success else 'FAILED'}"
-        )
-
-    print("=" * 55)
-
-    # Bybit is mandatory for this scanner run.
-    if not results.get("bybit", False):
-
-        raise RuntimeError(
-            "Bybit did not complete successfully. "
-            "Check the connection and logs."
-        )
-
-    print("BYBIT SCAN COMPLETED SUCCESSFULLY.")
+    scan_bybit()
 
 
 if __name__ == "__main__":
