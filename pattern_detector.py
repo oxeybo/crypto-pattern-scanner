@@ -3,9 +3,7 @@ import pandas as pd
 
 
 def find_swings(df, candles=3):
-    """Find confirmed swing highs and lows using candle wicks."""
-    highs = []
-    lows = []
+    highs, lows = [], []
 
     for i in range(candles, len(df) - candles):
         high = float(df["high"].iloc[i])
@@ -26,293 +24,250 @@ def find_swings(df, candles=3):
     return highs, lows
 
 
-def crossed_above(previous, current, level):
-    return previous <= level and current > level
+def is_golden_cross(df, i):
+    return (
+        df["ema50"].iloc[i-1] <= df["ema200"].iloc[i-1]
+        and df["ema50"].iloc[i] > df["ema200"].iloc[i]
+    )
 
 
-def crossed_below(previous, current):
-    return previous >= current
+def is_death_cross(df, i):
+    return (
+        df["ema50"].iloc[i-1] >= df["ema200"].iloc[i-1]
+        and df["ema50"].iloc[i] < df["ema200"].iloc[i]
+    )
 
 
 def detect_pattern(df):
     """
-    Detect the R1 -> R2 -> R3 setup.
+    Detect the completed R1-R2-R3 formation and final Death Cross.
 
-    Returns the completed setup when price touches final_support.
+    Returns the setup and support level.
+    The main scanner must monitor future candles for the support touch.
     """
 
-    required = {
+    required = [
         "open", "high", "low", "close", "ema50", "ema200"
-    }
+    ]
 
-    if not required.issubset(df.columns):
+    if not set(required).issubset(df.columns):
         return None
 
     df = df.copy().reset_index(drop=True)
 
-    for column in required:
-        df[column] = pd.to_numeric(df[column], errors="coerce")
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = df.dropna(subset=list(required)).reset_index(drop=True)
+    df = df.dropna(subset=required).reset_index(drop=True)
 
     if len(df) < 230:
         return None
 
-    swing_highs, swing_lows = find_swings(df, candles=3)
+    swing_highs, swing_lows = find_swings(df, 3)
 
-    # Stage 1: Initial Golden Cross.
     for gc1 in range(1, len(df)):
 
-        previous = df.iloc[gc1 - 1]
-        current = df.iloc[gc1]
-
-        if not (
-            previous["ema50"] <= previous["ema200"]
-            and current["ema50"] > current["ema200"]
-        ):
+        if not is_golden_cross(df, gc1):
             continue
 
-        # Price must previously have been below both EMAs.
         before = df.iloc[:gc1]
 
-        initial_condition = (
+        if not (
             (before["close"] < before["ema50"])
             & (before["close"] < before["ema200"])
             & (before["ema50"] < before["ema200"])
-        ).any()
-
-        if not initial_condition:
+        ).any():
             continue
 
-        # Stage 2: R1.
-        r1_candidates = [
-            (i, price) for i, price in swing_highs
-            if i > gc1
+        # R1: first confirmed swing high after initial Golden Cross.
+        r1_options = [
+            item for item in swing_highs if item[0] > gc1
         ]
 
-        for r1_index, r1 in r1_candidates:
+        for r1_index, r1 in r1_options:
 
-            # Find the first Death Cross after R1.
-            death1 = None
-
-            for i in range(r1_index + 1, len(df)):
-                p = df.iloc[i - 1]
-                c = df.iloc[i]
-
-                if (
-                    p["ema50"] >= p["ema200"]
-                    and c["ema50"] < c["ema200"]
-                ):
-                    death1 = i
-                    break
+            # First Death Cross after R1.
+            death1 = next(
+                (
+                    i for i in range(r1_index + 1, len(df))
+                    if is_death_cross(df, i)
+                ),
+                None
+            )
 
             if death1 is None:
                 continue
 
-            # Support formed during the first drop after R1.
-            support_candidates = [
-                (i, price) for i, price in swing_lows
-                if r1_index < i < death1
+            # Lowest confirmed support during the first drop.
+            support_options = [
+                item for item in swing_lows
+                if r1_index < item[0] < death1
             ]
 
-            if not support_candidates:
+            if not support_options:
                 continue
 
-            # Use the lowest confirmed support from that drop.
             support_index, final_support = min(
-                support_candidates,
-                key=lambda item: item[1]
+                support_options, key=lambda item: item[1]
             )
 
-            # Stage 3: Price must close above R1.
-            r1_breakout = None
+            # Price must close above R1.
+            breakout1 = next(
+                (
+                    i for i in range(death1 + 1, len(df))
+                    if df["close"].iloc[i] > r1
+                ),
+                None
+            )
 
-            for i in range(death1 + 1, len(df)):
-                if df["close"].iloc[i] > r1:
-                    r1_breakout = i
-                    break
-
-            if r1_breakout is None:
+            if breakout1 is None:
                 continue
 
-            # R2 is the next confirmed swing high above R1.
-            r2_candidates = [
-                (i, price) for i, price in swing_highs
-                if i > r1_breakout and price > r1
+            # R2: next confirmed swing high above R1.
+            r2_options = [
+                item for item in swing_highs
+                if item[0] > breakout1 and item[1] > r1
             ]
 
-            if not r2_candidates:
+            if not r2_options:
                 continue
 
-            r2_index, r2 = r2_candidates[0]
+            r2_index, r2 = r2_options[0]
 
-            # Both EMAs must be above R1.
-            ema_condition = (
-                (df["ema50"].iloc[r1_breakout:r2_index + 1] > r1)
-                & (df["ema200"].iloc[r1_breakout:r2_index + 1] > r1)
+            # Both EMAs must move above R1.
+            ema_above_r1 = (
+                (df["ema50"].iloc[breakout1:r2_index + 1] > r1)
+                & (df["ema200"].iloc[breakout1:r2_index + 1] > r1)
             ).any()
 
-            if not ema_condition:
+            if not ema_above_r1:
                 continue
 
-            # Stage 4: Retest of R1.
-            retest_index = None
+            # R1 retest: wick touches and candle closes at/above R1.
+            retest = next(
+                (
+                    i for i in range(r2_index + 1, len(df))
+                    if df["low"].iloc[i] <= r1
+                    and df["close"].iloc[i] >= r1
+                ),
+                None
+            )
 
-            for i in range(r2_index + 1, len(df)):
-                candle = df.iloc[i]
-
-                if candle["low"] <= r1 and candle["close"] >= r1:
-                    retest_index = i
-                    break
-
-            if retest_index is None:
+            if retest is None:
                 continue
 
-            # EMA50 must not Death Cross below EMA200 after retest.
-            death_after_retest = False
-
-            for i in range(retest_index + 1, len(df)):
-                p = df.iloc[i - 1]
-                c = df.iloc[i]
-
-                if (
-                    p["ema50"] >= p["ema200"]
-                    and c["ema50"] < c["ema200"]
-                ):
-                    death_after_retest = True
-                    break
-
-            if death_after_retest:
+            # No Death Cross between R1 retest and R2 breakout.
+            if any(
+                is_death_cross(df, i)
+                for i in range(retest + 1, len(df))
+            ):
                 continue
 
-            # Stage 5: Price closes above R2.
-            r2_breakout = None
+            # Price must close above R2.
+            breakout2 = next(
+                (
+                    i for i in range(retest + 1, len(df))
+                    if df["close"].iloc[i] > r2
+                ),
+                None
+            )
 
-            for i in range(retest_index + 1, len(df)):
-                if df["close"].iloc[i] > r2:
-                    r2_breakout = i
-                    break
-
-            if r2_breakout is None:
+            if breakout2 is None:
                 continue
 
-            # R3 is the next confirmed swing high after R2 breakout.
-            r3_candidates = [
-                (i, price) for i, price in swing_highs
-                if i > r2_breakout and price > r2
+            # R3: next confirmed swing high after R2 breakout.
+            r3_options = [
+                item for item in swing_highs
+                if item[0] > breakout2 and item[1] > r2
             ]
 
-            if not r3_candidates:
+            if not r3_options:
                 continue
 
-            r3_index, r3 = r3_candidates[0]
+            r3_index, r3 = r3_options[0]
 
-            # Stage 6: Golden Cross after the R2 breakout.
-            gc2 = None
-
-            for i in range(r2_breakout + 1, len(df)):
-                p = df.iloc[i - 1]
-                c = df.iloc[i]
-
-                if (
-                    p["ema50"] <= p["ema200"]
-                    and c["ema50"] > c["ema200"]
-                ):
-                    gc2 = i
-                    break
+            # Golden Cross after the R2 breakout.
+            gc2 = next(
+                (
+                    i for i in range(breakout2 + 1, len(df))
+                    if is_golden_cross(df, i)
+                ),
+                None
+            )
 
             if gc2 is None or gc2 <= r3_index:
                 continue
 
             # EMA50 must cross above R3.
-            ema50_cross_r3 = None
-
-            for i in range(gc2 + 1, len(df)):
-                if crossed_above(
-                    df["ema50"].iloc[i - 1],
-                    df["ema50"].iloc[i],
-                    r3
-                ):
-                    ema50_cross_r3 = i
-                    break
+            ema50_cross_r3 = next(
+                (
+                    i for i in range(gc2 + 1, len(df))
+                    if df["ema50"].iloc[i-1] <= r3
+                    and df["ema50"].iloc[i] > r3
+                ),
+                None
+            )
 
             if ema50_cross_r3 is None:
                 continue
 
             # EMA200 must not cross above R3.
             ema200_cross_r3 = any(
-                crossed_above(
-                    df["ema200"].iloc[i - 1],
-                    df["ema200"].iloc[i],
-                    r3
-                )
-                for i in range(r2_breakout + 1, len(df))
+                df["ema200"].iloc[i-1] <= r3
+                and df["ema200"].iloc[i] > r3
+                for i in range(breakout2 + 1, len(df))
             )
 
             if ema200_cross_r3:
                 continue
 
-            # Stage 7: Final Death Cross while EMA50 remains above R1.
-            final_death = None
-
-            for i in range(ema50_cross_r3 + 1, len(df)):
-                p = df.iloc[i - 1]
-                c = df.iloc[i]
-
-                if (
-                    p["ema50"] >= p["ema200"]
-                    and c["ema50"] < c["ema200"]
-                    and c["ema50"] > r1
-                ):
-                    final_death = i
-                    break
+            # Final Death Cross while EMA50 remains above R1.
+            final_death = next(
+                (
+                    i for i in range(ema50_cross_r3 + 1, len(df))
+                    if is_death_cross(df, i)
+                    and df["ema50"].iloc[i] > r1
+                ),
+                None
+            )
 
             if final_death is None:
                 continue
 
-            # Stage 8: Price must avoid touching either EMA
-            # before reaching the final support.
-            support_touch = None
+            # Price must not touch either EMA after final Death Cross.
+            invalid_touch = False
 
             for i in range(final_death + 1, len(df)):
                 candle = df.iloc[i]
 
-                # Exact support-level touch using candle range.
-                touched_support = (
-                    candle["low"] <= final_support <= candle["high"]
+                touch50 = (
+                    candle["low"] <= candle["ema50"]
+                    <= candle["high"]
                 )
 
-                if touched_support:
-                    support_touch = i
+                touch200 = (
+                    candle["low"] <= candle["ema200"]
+                    <= candle["high"]
+                )
+
+                if touch50 or touch200:
+                    invalid_touch = True
                     break
 
-                # Reject the setup if either EMA is touched first.
-                touched_ema50 = (
-                    candle["low"] <= candle["ema50"] <= candle["high"]
-                )
-
-                touched_ema200 = (
-                    candle["low"] <= candle["ema200"] <= candle["high"]
-                )
-
-                if touched_ema50 or touched_ema200:
-                    break
-
-            if support_touch is None:
+            if invalid_touch:
                 continue
 
             return {
-                "r1": r1,
-                "r2": r2,
-                "r3": r3,
-                "final_support": final_support,
+                "r1": float(r1),
+                "r2": float(r2),
+                "r3": float(r3),
+                "final_support": float(final_support),
                 "r1_index": r1_index,
                 "r2_index": r2_index,
                 "r3_index": r3_index,
                 "support_index": support_index,
                 "final_death_cross_index": final_death,
-                "support_touch_index": support_touch,
-                "alert_triggered": True
+                "alert_triggered": False
             }
 
     return None
