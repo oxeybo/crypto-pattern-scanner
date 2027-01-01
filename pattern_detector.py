@@ -39,15 +39,10 @@ def is_death_cross(df, i):
 
 
 def detect_pattern(df):
-    """
-    Detect the completed R1-R2-R3 formation and final Death Cross.
-
-    Returns the setup and support level.
-    The main scanner must monitor future candles for the support touch.
-    """
 
     required = [
-        "open", "high", "low", "close", "ema50", "ema200"
+        "open", "high", "low", "close",
+        "ema50", "ema200"
     ]
 
     if not set(required).issubset(df.columns):
@@ -72,21 +67,24 @@ def detect_pattern(df):
 
         before = df.iloc[:gc1]
 
-        if not (
+        previous_bearish_condition = (
             (before["close"] < before["ema50"])
             & (before["close"] < before["ema200"])
             & (before["ema50"] < before["ema200"])
-        ).any():
+        ).any()
+
+        if not previous_bearish_condition:
             continue
 
-        # R1: first confirmed swing high after initial Golden Cross.
+        # R1
         r1_options = [
-            item for item in swing_highs if item[0] > gc1
+            item for item in swing_highs
+            if item[0] > gc1
         ]
 
         for r1_index, r1 in r1_options:
 
-            # First Death Cross after R1.
+            # First Death Cross
             death1 = next(
                 (
                     i for i in range(r1_index + 1, len(df))
@@ -98,7 +96,7 @@ def detect_pattern(df):
             if death1 is None:
                 continue
 
-            # Lowest confirmed support during the first drop.
+            # Final Support
             support_options = [
                 item for item in swing_lows
                 if r1_index < item[0] < death1
@@ -108,10 +106,11 @@ def detect_pattern(df):
                 continue
 
             support_index, final_support = min(
-                support_options, key=lambda item: item[1]
+                support_options,
+                key=lambda item: item[1]
             )
 
-            # Price must close above R1.
+            # First breakout above R1
             breakout1 = next(
                 (
                     i for i in range(death1 + 1, len(df))
@@ -123,7 +122,7 @@ def detect_pattern(df):
             if breakout1 is None:
                 continue
 
-            # R2: next confirmed swing high above R1.
+            # R2
             r2_options = [
                 item for item in swing_highs
                 if item[0] > breakout1 and item[1] > r1
@@ -134,21 +133,22 @@ def detect_pattern(df):
 
             r2_index, r2 = r2_options[0]
 
-            # Both EMAs must move above R1.
             ema_above_r1 = (
-                (df["ema50"].iloc[breakout1:r2_index + 1] > r1)
-                & (df["ema200"].iloc[breakout1:r2_index + 1] > r1)
+                (df["ema50"].iloc[breakout1:r2_index+1] > r1)
+                & (df["ema200"].iloc[breakout1:r2_index+1] > r1)
             ).any()
 
             if not ema_above_r1:
                 continue
 
-            # R1 retest: wick touches and candle closes at/above R1.
+            # R1 retest
             retest = next(
                 (
                     i for i in range(r2_index + 1, len(df))
-                    if df["low"].iloc[i] <= r1
-                    and df["close"].iloc[i] >= r1
+                    if (
+                        df["low"].iloc[i] <= r1
+                        and df["close"].iloc[i] >= r1
+                    )
                 ),
                 None
             )
@@ -156,14 +156,14 @@ def detect_pattern(df):
             if retest is None:
                 continue
 
-            # No Death Cross between R1 retest and R2 breakout.
+            # Reject if another Death Cross occurs after retest
             if any(
                 is_death_cross(df, i)
                 for i in range(retest + 1, len(df))
             ):
                 continue
 
-            # Price must close above R2.
+            # Second breakout above R2
             breakout2 = next(
                 (
                     i for i in range(retest + 1, len(df))
@@ -175,7 +175,7 @@ def detect_pattern(df):
             if breakout2 is None:
                 continue
 
-            # R3: next confirmed swing high after R2 breakout.
+            # R3
             r3_options = [
                 item for item in swing_highs
                 if item[0] > breakout2 and item[1] > r2
@@ -186,7 +186,7 @@ def detect_pattern(df):
 
             r3_index, r3 = r3_options[0]
 
-            # Golden Cross after the R2 breakout.
+            # Second Golden Cross
             gc2 = next(
                 (
                     i for i in range(breakout2 + 1, len(df))
@@ -198,12 +198,14 @@ def detect_pattern(df):
             if gc2 is None or gc2 <= r3_index:
                 continue
 
-            # EMA50 must cross above R3.
+            # EMA50 crosses above R3
             ema50_cross_r3 = next(
                 (
                     i for i in range(gc2 + 1, len(df))
-                    if df["ema50"].iloc[i-1] <= r3
-                    and df["ema50"].iloc[i] > r3
+                    if (
+                        df["ema50"].iloc[i-1] <= r3
+                        and df["ema50"].iloc[i] > r3
+                    )
                 ),
                 None
             )
@@ -211,22 +213,26 @@ def detect_pattern(df):
             if ema50_cross_r3 is None:
                 continue
 
-            # EMA200 must not cross above R3.
+            # EMA200 must not cross above R3
             ema200_cross_r3 = any(
-                df["ema200"].iloc[i-1] <= r3
-                and df["ema200"].iloc[i] > r3
+                (
+                    df["ema200"].iloc[i-1] <= r3
+                    and df["ema200"].iloc[i] > r3
+                )
                 for i in range(breakout2 + 1, len(df))
             )
 
             if ema200_cross_r3:
                 continue
 
-            # Final Death Cross while EMA50 remains above R1.
+            # Final Death Cross
             final_death = next(
                 (
                     i for i in range(ema50_cross_r3 + 1, len(df))
-                    if is_death_cross(df, i)
-                    and df["ema50"].iloc[i] > r1
+                    if (
+                        is_death_cross(df, i)
+                        and df["ema50"].iloc[i] > r1
+                    )
                 ),
                 None
             )
@@ -234,38 +240,23 @@ def detect_pattern(df):
             if final_death is None:
                 continue
 
-            # Price must not touch either EMA after final Death Cross.
-            invalid_touch = False
-
-            for i in range(final_death + 1, len(df)):
-                candle = df.iloc[i]
-
-                touch50 = (
-                    candle["low"] <= candle["ema50"]
-                    <= candle["high"]
-                )
-
-                touch200 = (
-                    candle["low"] <= candle["ema200"]
-                    <= candle["high"]
-                )
-
-                if touch50 or touch200:
-                    invalid_touch = True
-                    break
-
-            if invalid_touch:
-                continue
+            # Setup found.
+            # Main.py will monitor what happens after this
+            # Final Death Cross:
+            # 1. EMA50 or EMA200 touch = invalidate setup.
+            # 2. Final Support proximity = trigger alert.
 
             return {
                 "r1": float(r1),
                 "r2": float(r2),
                 "r3": float(r3),
                 "final_support": float(final_support),
+
                 "r1_index": r1_index,
                 "r2_index": r2_index,
                 "r3_index": r3_index,
                 "support_index": support_index,
+
                 "final_death_cross_index": final_death,
                 "alert_triggered": False
             }
