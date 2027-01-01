@@ -1,9 +1,11 @@
+
 name: Crypto Pattern Scanner
 
 on:
-  workflow_dispatch:
   schedule:
     - cron: "*/5 * * * *"
+
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +17,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
+
     timeout-minutes: 10
 
     steps:
@@ -25,16 +28,47 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run automatic scanner
+      - name: Test Bybit API connectivity
+        run: |
+          python - <<'PY'
+          import requests
+
+          endpoints = [
+              "https://api.bybit.com/v5/market/time",
+              "https://api.bytick.com/v5/market/time",
+          ]
+
+          for url in endpoints:
+              print("\nTesting:", url)
+
+              try:
+                  response = requests.get(url, timeout=20)
+                  print("HTTP status:", response.status_code)
+                  print("Response:", response.text[:500])
+
+                  if response.status_code == 200:
+                      print("Endpoint is reachable.")
+                  elif response.status_code == 403:
+                      print("Access forbidden. Check Bybit regional restrictions.")
+                  else:
+                      print("Endpoint returned an unexpected response.")
+
+              except requests.RequestException as error:
+                  print("Connection error:", error)
+          PY
+
+      - name: Run Python scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          PYTHONUNBUFFERED: "1"
-        run: |
-          python main.py
+          TIMEFRAME: "1h"
+          OHLCV_LIMIT: "1000"
+        run: python main.py
