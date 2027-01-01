@@ -12,6 +12,7 @@ from strategy import calculate_emas
 from pattern_detector import detect_pattern
 
 
+# SETTINGS
 OKX_URL = "https://www.okx.com"
 TELEGRAM_URL = "https://api.telegram.org"
 
@@ -26,42 +27,50 @@ STATE_FILE = Path("alert_state.json")
 session = requests.Session()
 
 
+# LOAD AND SAVE ALERT HISTORY
 def load_state():
     if STATE_FILE.exists():
         try:
             return json.loads(STATE_FILE.read_text())
-        except Exception:
-            pass
+        except (json.JSONDecodeError, OSError):
+            print("Could not read alert history. Starting empty.")
+
     return {}
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, indent=2))
+    STATE_FILE.write_text(
+        json.dumps(state, indent=2)
+    )
 
 
+# GET ALL LIVE OKX USDT PERPETUAL CONTRACTS
 def get_instruments():
     url = f"{OKX_URL}/api/v5/public/instruments"
 
     response = session.get(
         url,
         params={"instType": "SWAP"},
-        timeout=20
+        timeout=30
     )
+
     response.raise_for_status()
+    result = response.json()
 
-    data = response.json()
+    if result.get("code") != "0":
+        raise RuntimeError(result.get("msg", "OKX API error"))
 
-    if data.get("code") != "0":
-        raise RuntimeError(data.get("msg", "OKX instrument error"))
-
-    return [
+    instruments = [
         item["instId"]
-        for item in data["data"]
+        for item in result["data"]
         if item.get("settleCcy") == "USDT"
         and item.get("state") == "live"
     ]
 
+    return instruments
 
+
+# DOWNLOAD CONFIRMED CANDLES
 def get_candles(symbol, timeframe):
     url = f"{OKX_URL}/api/v5/market/candles"
 
@@ -72,29 +81,39 @@ def get_candles(symbol, timeframe):
             "bar": timeframe,
             "limit": CANDLE_LIMIT
         },
-        timeout=20
+        timeout=30
     )
+
     response.raise_for_status()
+    result = response.json()
 
-    data = response.json()
-
-    if data.get("code") != "0":
+    if result.get("code") != "0":
         return None
 
-    rows = data.get("data", [])
+    rows = result.get("data", [])
 
     if not rows:
         return None
 
     columns = [
-        "timestamp", "open", "high", "low", "close",
-        "volume", "volume_currency", "volume_quote", "confirm"
+        "timestamp",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "volume_currency",
+        "volume_quote",
+        "confirm"
     ]
 
     df = pd.DataFrame(rows, columns=columns)
 
-    for col in ["open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+    for column in ["open", "high", "low", "close"]:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
+        )
 
     df["timestamp"] = pd.to_datetime(
         pd.to_numeric(df["timestamp"]),
@@ -102,10 +121,17 @@ def get_candles(symbol, timeframe):
         utc=True
     )
 
+    # Only use completed candles.
     df = df[df["confirm"] == "1"]
+
+    # Oldest candle first.
     df = df.sort_values("timestamp").reset_index(drop=True)
 
-    if len(df) < 220:
+    df = df.dropna(
+        subset=["open", "high", "low", "close"]
+    )
+
+    if len(df) < 230:
         return None
 
     df = calculate_emas(df)
@@ -113,23 +139,53 @@ def get_candles(symbol, timeframe):
     return df
 
 
+# CHECK WHETHER PRICE TOUCHED FINAL SUPPORT
+def check_support_touch(df, setup):
+    support = float(setup["final_support"])
+    death_index = int(setup["final_death_cross_index"])
+
+    for i in range(death_index + 1, len(df)):
+        candle = df.iloc[i]
+
+        # Exact wick touch of the support level.
+        if candle["low"] <= support <= candle["high"]:
+            return True
+
+        # Reject if either EMA is touched before support.
+        touch_50 = (
+            candle["low"] <= candle["ema50"]
+            <= candle["high"]
+        )
+
+        touch_200 = (
+            candle["low"] <= candle["ema200"]
+            <= candle["high"]
+        )
+
+        if touch_50 or touch_200:
+            return False
+
+    return False
+
+
+# CREATE TECHNICAL ANALYSIS CHART
 def create_chart(df, symbol, timeframe, setup):
     chart = df.tail(100).copy()
 
-    chart.index = pd.DatetimeIndex(chart["timestamp"])
-
-    levels = [
-        setup["r1"],
-        setup["r2"],
-        setup["r3"],
-        setup["final_support"]
-    ]
-
-    labels = ["R1", "R2", "R3", "Final Support"]
+    chart.index = pd.DatetimeIndex(
+        chart["timestamp"]
+    )
 
     filename = (
         f"chart_{symbol.replace('-', '_')}_{timeframe}.png"
     )
+
+    levels = [
+        float(setup["r1"]),
+        float(setup["r2"]),
+        float(setup["r3"]),
+        float(setup["final_support"])
+    ]
 
     mpf.plot(
         chart,
@@ -149,12 +205,17 @@ def create_chart(df, symbol, timeframe, setup):
         savefig=filename
     )
 
-    return filename, labels
+    return filename
 
 
+# SEND TELEGRAM ALERT
 def send_telegram(message, image_path=None):
+
     if image_path and os.path.exists(image_path):
-        url = f"{TELEGRAM_URL}/bot{BOT_TOKEN}/sendPhoto"
+
+        url = (
+            f"{TELEGRAM_URL}/bot{BOT_TOKEN}/sendPhoto"
+        )
 
         with open(image_path, "rb") as photo:
             response = session.post(
@@ -164,10 +225,14 @@ def send_telegram(message, image_path=None):
                     "caption": message
                 },
                 files={"photo": photo},
-                timeout=30
+                timeout=40
             )
+
     else:
-        url = f"{TELEGRAM_URL}/bot{BOT_TOKEN}/sendMessage"
+
+        url = (
+            f"{TELEGRAM_URL}/bot{BOT_TOKEN}/sendMessage"
+        )
 
         response = session.post(
             url,
@@ -183,15 +248,22 @@ def send_telegram(message, image_path=None):
     result = response.json()
 
     if not result.get("ok"):
-        raise RuntimeError("Telegram could not send the alert.")
+        raise RuntimeError(
+            "Telegram rejected the alert."
+        )
 
 
+# MAIN SCANNER
 def scan():
+
     state = load_state()
 
     instruments = get_instruments()
 
-    print(f"Found {len(instruments)} live USDT perpetual contracts.")
+    print(
+        f"Found {len(instruments)} live "
+        "USDT perpetual contracts."
+    )
 
     for symbol in instruments:
 
@@ -200,6 +272,8 @@ def scan():
             key = f"{symbol}_{timeframe}"
 
             try:
+                print(f"Scanning {symbol} | {timeframe}")
+
                 df = get_candles(symbol, timeframe)
 
                 if df is None:
@@ -210,74 +284,76 @@ def scan():
                 if setup is None:
                     continue
 
-                # Find candles after the final Death Cross
-                # that touched the exact final support.
-                support = setup["final_support"]
-                death_index = setup["final_death_cross_index"]
-
-                touched = False
-
-                for i in range(death_index + 1, len(df)):
-                    candle = df.iloc[i]
-
-                    if candle["low"] <= support <= candle["high"]:
-                        touched = True
-                        break
-
-                    if (
-                        candle["low"] <= candle["ema50"] <= candle["high"]
-                        or candle["low"] <= candle["ema200"] <= candle["high"]
-                    ):
-                        break
-
-                if not touched:
+                # Wait for the exact final support touch.
+                if not check_support_touch(df, setup):
                     continue
 
-                # Prevent duplicate alerts.
-                candle_time = str(df.iloc[-1]["timestamp"])
+                # Use the actual final Death Cross timestamp.
+                death_index = setup["final_death_cross_index"]
 
-                alert_id = (
-                    f"{key}_{setup['final_death_cross_index']}_"
-                    f"{support}_{candle_time}"
+                death_time = str(
+                    df.iloc[death_index]["timestamp"]
                 )
 
+                support = float(setup["final_support"])
+
+                # Stable ID for this particular setup.
+                alert_id = (
+                    f"{death_time}_{support:.12g}"
+                )
+
+                # Do not send the same alert twice.
                 if state.get(key) == alert_id:
                     continue
 
-                image_path, _ = create_chart(
-                    df, symbol, timeframe, setup
+                # Generate chart.
+                image_path = create_chart(
+                    df,
+                    symbol,
+                    timeframe,
+                    setup
                 )
 
                 message = (
-                    f"CRYPTO PATTERN ALERT\n\n"
+                    "CRYPTO PATTERN ALERT\n\n"
                     f"Coin: {symbol}\n"
                     f"Timeframe: {timeframe}\n\n"
                     f"R1: {setup['r1']}\n"
                     f"R2: {setup['r2']}\n"
                     f"R3: {setup['r3']}\n\n"
-                    f"Final Support: {support}\n"
-                    f"Alert: Price touched final support.\n"
-                    f"Detection: Candle wick touch\n"
-                    f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+                    f"Final Support: {support}\n\n"
+                    "Signal: Final support touched\n"
+                    "Confirmation: Candle wick\n"
+                    "Time: "
+                    f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
                 )
 
+                # Send alert first.
                 send_telegram(message, image_path)
 
+                # Save alert history only after successful sending.
                 state[key] = alert_id
                 save_state(state)
+
+                print(
+                    f"TELEGRAM ALERT SENT: "
+                    f"{symbol} {timeframe}"
+                )
 
                 if os.path.exists(image_path):
                     os.remove(image_path)
 
-                print(f"ALERT SENT: {symbol} {timeframe}")
-
             except Exception as error:
-                print(f"Error scanning {symbol} {timeframe}: {error}")
+
+                print(
+                    f"ERROR: {symbol} {timeframe}: {error}"
+                )
 
             time.sleep(0.12)
 
     save_state(state)
-    print("Scan completed.")
+
+    print("SCAN COMPLETED.")
 
 
 if __name__ == "__main__":
