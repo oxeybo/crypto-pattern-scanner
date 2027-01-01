@@ -25,8 +25,8 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 EXCHANGE_NAME = "BYBIT"
 
-# Official alternative Bybit mainnet API domain.
-BYBIT_HOSTNAME = "api.bytick.com"
+# CCXT automatically adds "api." to this hostname.
+BYBIT_HOSTNAME = "bytick.com"
 
 
 # =====================================================
@@ -103,14 +103,24 @@ def get_exchange():
         "enableRateLimit": True,
         "timeout": 30000,
         "hostname": BYBIT_HOSTNAME,
+
         "options": {
             "defaultType": "swap",
+            "defaultSubType": "linear",
+            "defaultSettle": "USDT",
+
+            # Load USDT linear perpetual markets only.
+            "fetchMarkets": {
+                "types": ["linear"]
+            },
         },
     })
 
     print(
-        f"Connecting to Bybit using {BYBIT_HOSTNAME}..."
+        f"Connecting to Bybit using api.{BYBIT_HOSTNAME}..."
     )
+
+    print("Loading USDT linear perpetual markets...")
 
     exchange.load_markets()
 
@@ -374,7 +384,7 @@ def main():
     print("=" * 50)
 
     print(f"Exchange: {EXCHANGE_NAME}")
-    print(f"API domain: {BYBIT_HOSTNAME}")
+    print(f"API domain: api.{BYBIT_HOSTNAME}")
     print(f"Timeframe: {TIMEFRAME}")
     print(f"OHLCV limit: {OHLCV_LIMIT}")
 
