@@ -25,6 +25,9 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 EXCHANGE_NAME = "BYBIT"
 
+# Official alternative Bybit mainnet API domain.
+BYBIT_HOSTNAME = "api.bytick.com"
+
 
 # =====================================================
 # DUPLICATE PROTECTION
@@ -99,12 +102,15 @@ def get_exchange():
     exchange = ccxt.bybit({
         "enableRateLimit": True,
         "timeout": 30000,
+        "hostname": BYBIT_HOSTNAME,
         "options": {
             "defaultType": "swap",
         },
     })
 
-    print("Connecting to Bybit...")
+    print(
+        f"Connecting to Bybit using {BYBIT_HOSTNAME}..."
+    )
 
     exchange.load_markets()
 
@@ -163,7 +169,7 @@ def fetch_frame(exchange, symbol):
         ],
     )
 
-    # Exclude the currently forming candle.
+    # Ignore the currently forming candle.
     frame = frame.iloc[:-1].reset_index(drop=True)
 
     if len(frame) < 260:
@@ -183,7 +189,7 @@ def format_alert(signal):
     return (
         "🎯 FINAL SUPPORT ALERT\n\n"
 
-        f"Exchange: BYBIT\n"
+        "Exchange: BYBIT\n"
         f"Pair: {signal.symbol}\n"
         f"Timeframe: {signal.timeframe}\n"
 
@@ -244,7 +250,7 @@ def scan_bybit():
                 "No eligible Bybit USDT perpetual markets found."
             )
 
-        # Test real candle access before full scanning.
+        # Test actual candle access.
         test_symbol = symbols[0]
 
         print(f"\nTesting candle access: {test_symbol}")
@@ -257,7 +263,7 @@ def scan_bybit():
 
         if not test_rows or len(test_rows) < 260:
             raise RuntimeError(
-                "Bybit connection worked, but test candle data was insufficient."
+                "Bybit candle data test failed."
             )
 
         print("BYBIT CANDLE DATA TEST PASSED.")
@@ -368,6 +374,7 @@ def main():
     print("=" * 50)
 
     print(f"Exchange: {EXCHANGE_NAME}")
+    print(f"API domain: {BYBIT_HOSTNAME}")
     print(f"Timeframe: {TIMEFRAME}")
     print(f"OHLCV limit: {OHLCV_LIMIT}")
 
