@@ -18,15 +18,23 @@ from scanner import detect_completed_setup
 TIMEFRAME = os.getenv("TIMEFRAME", "1h")
 OHLCV_LIMIT = int(os.getenv("OHLCV_LIMIT", "1000"))
 
+# Wait between individual coin requests.
+PAIR_DELAY_SECONDS = 0.35
+
+# Wait after a completed full scan before starting again.
+SCAN_INTERVAL_SECONDS = int(
+    os.getenv("SCAN_INTERVAL_SECONDS", "300")
+)
+
 STATE_FILE = Path("state.json")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 EXCHANGE_NAME = "BYBIT"
-
-# CCXT automatically adds "api." to this hostname.
 BYBIT_HOSTNAME = "bytick.com"
+
+MAX_RATE_LIMIT_RETRIES = 3
 
 
 # =====================================================
@@ -47,14 +55,19 @@ def load_state():
         return state
 
     except (json.JSONDecodeError, OSError):
+        print("WARNING: Could not read state.json.")
         return {"alerted": [], "last_run": None}
 
 
 def save_state(state):
 
-    STATE_FILE.write_text(
+    temporary_file = STATE_FILE.with_suffix(".tmp")
+
+    temporary_file.write_text(
         json.dumps(state, indent=2)
     )
+
+    temporary_file.replace(STATE_FILE)
 
 
 # =====================================================
@@ -69,7 +82,7 @@ def send_telegram(message):
         )
 
     url = (
-        f"https://api.telegram.org/"
+        "https://api.telegram.org/"
         f"bot{TELEGRAM_TOKEN}/sendMessage"
     )
 
@@ -109,7 +122,6 @@ def get_exchange():
             "defaultSubType": "linear",
             "defaultSettle": "USDT",
 
-            # Load USDT linear perpetual markets only.
             "fetchMarkets": {
                 "types": ["linear"]
             },
@@ -127,6 +139,55 @@ def get_exchange():
     print("BYBIT CONNECTION SUCCESSFUL.")
 
     return exchange
+
+
+# =====================================================
+# RATE-LIMIT RETRY
+# =====================================================
+
+def is_rate_limit_error(exc):
+
+    message = str(exc).lower()
+
+    return (
+        isinstance(exc, ccxt.RateLimitExceeded)
+        or "10006" in message
+        or "too many visits" in message
+    )
+
+
+def fetch_ohlcv_with_retry(exchange, symbol, limit):
+
+    for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+
+        try:
+
+            return exchange.fetch_ohlcv(
+                symbol,
+                timeframe=TIMEFRAME,
+                limit=limit,
+            )
+
+        except Exception as exc:
+
+            if not is_rate_limit_error(exc):
+                raise
+
+            if attempt >= MAX_RATE_LIMIT_RETRIES:
+                raise
+
+            wait_seconds = 10 * (2 ** attempt)
+
+            print(
+                f"RATE LIMIT: {symbol}. "
+                f"Retry {attempt + 1}/"
+                f"{MAX_RATE_LIMIT_RETRIES} "
+                f"after {wait_seconds} seconds."
+            )
+
+            time.sleep(wait_seconds)
+
+    return None
 
 
 # =====================================================
@@ -158,10 +219,10 @@ def eligible_symbols(exchange):
 
 def fetch_frame(exchange, symbol):
 
-    rows = exchange.fetch_ohlcv(
+    rows = fetch_ohlcv_with_retry(
+        exchange,
         symbol,
-        timeframe=TIMEFRAME,
-        limit=OHLCV_LIMIT,
+        OHLCV_LIMIT,
     )
 
     if not rows or len(rows) < 260:
@@ -215,7 +276,8 @@ def format_alert(signal):
         "✅ R2 breakout and R3 progression\n"
         "✅ EMA50 crossed above R3 while EMA200 remained below\n"
         "✅ Final Death Cross\n"
-        "✅ No EMA contact before support touch\n\n"
+        "✅ EMA200 untouched after final Death Cross\n"
+        "✅ EMA50 penetration within 0.1% tolerance\n\n"
 
         f"R1: {d['r1']:.12g}\n"
         f"R2: {d['r2']:.12g}\n"
@@ -260,15 +322,15 @@ def scan_bybit():
                 "No eligible Bybit USDT perpetual markets found."
             )
 
-        # Test actual candle access.
+        # Test actual candle access with retry.
         test_symbol = symbols[0]
 
         print(f"\nTesting candle access: {test_symbol}")
 
-        test_rows = exchange.fetch_ohlcv(
+        test_rows = fetch_ohlcv_with_retry(
+            exchange,
             test_symbol,
-            timeframe=TIMEFRAME,
-            limit=300,
+            300,
         )
 
         if not test_rows or len(test_rows) < 260:
@@ -339,7 +401,7 @@ def scan_bybit():
                     f"{type(exc).__name__}: {exc}"
                 )
 
-            time.sleep(0.15)
+            time.sleep(PAIR_DELAY_SECONDS)
 
             if number % 50 == 0:
 
@@ -357,6 +419,7 @@ def scan_bybit():
         print("BYBIT SCAN COMPLETE")
         print("=" * 50)
 
+        print(f"Eligible pairs: {len(symbols)}")
         print(f"Pairs with sufficient candles: {processed}")
         print(f"New alerts: {found}")
         print(f"Pair errors: {errors}")
@@ -374,7 +437,7 @@ def scan_bybit():
 
 
 # =====================================================
-# MAIN
+# CONTINUOUS SCANNING
 # =====================================================
 
 def main():
@@ -387,8 +450,27 @@ def main():
     print(f"API domain: api.{BYBIT_HOSTNAME}")
     print(f"Timeframe: {TIMEFRAME}")
     print(f"OHLCV limit: {OHLCV_LIMIT}")
+    print(
+        f"Delay between scans: {SCAN_INTERVAL_SECONDS} seconds"
+    )
 
-    scan_bybit()
+    while True:
+
+        try:
+
+            scan_bybit()
+
+        except Exception as exc:
+
+            print("\nSCANNER CYCLE FAILED:")
+            print(f"{type(exc).__name__}: {exc}")
+
+        print(
+            f"\nNext scan starts in "
+            f"{SCAN_INTERVAL_SECONDS} seconds."
+        )
+
+        time.sleep(SCAN_INTERVAL_SECONDS)
 
 
 if __name__ == "__main__":
