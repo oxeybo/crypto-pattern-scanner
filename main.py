@@ -18,10 +18,8 @@ from scanner import detect_completed_setup
 TIMEFRAME = os.getenv("TIMEFRAME", "1h")
 OHLCV_LIMIT = int(os.getenv("OHLCV_LIMIT", "1000"))
 
-# Wait between individual coin requests.
 PAIR_DELAY_SECONDS = 0.35
 
-# Wait after a completed full scan before starting again.
 SCAN_INTERVAL_SECONDS = int(
     os.getenv("SCAN_INTERVAL_SECONDS", "300")
 )
@@ -44,19 +42,43 @@ MAX_RATE_LIMIT_RETRIES = 3
 def load_state():
 
     if not STATE_FILE.exists():
-        return {"alerted": [], "last_run": None}
+        return {
+            "alerted": [],
+            "last_run": None
+        }
 
     try:
-        state = json.loads(STATE_FILE.read_text())
+
+        state = json.loads(
+            STATE_FILE.read_text(encoding="utf-8")
+        )
+
+        if not isinstance(state, dict):
+            raise ValueError("Invalid state format")
 
         if not isinstance(state.get("alerted"), list):
             state["alerted"] = []
 
+        state["alerted"] = [
+            str(key) for key in state["alerted"]
+        ]
+
         return state
 
-    except (json.JSONDecodeError, OSError):
-        print("WARNING: Could not read state.json.")
-        return {"alerted": [], "last_run": None}
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+
+        print(
+            f"WARNING: Could not read state.json: {exc}"
+        )
+
+        print(
+            "WARNING: Existing duplicate history may be unavailable."
+        )
+
+        return {
+            "alerted": [],
+            "last_run": None
+        }
 
 
 def save_state(state):
@@ -64,7 +86,8 @@ def save_state(state):
     temporary_file = STATE_FILE.with_suffix(".tmp")
 
     temporary_file.write_text(
-        json.dumps(state, indent=2)
+        json.dumps(state, indent=2),
+        encoding="utf-8"
     )
 
     temporary_file.replace(STATE_FILE)
@@ -77,6 +100,7 @@ def save_state(state):
 def send_telegram(message):
 
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+
         raise RuntimeError(
             "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID."
         )
@@ -101,9 +125,12 @@ def send_telegram(message):
     payload = response.json()
 
     if not payload.get("ok"):
+
         raise RuntimeError(
             f"Telegram API error: {payload}"
         )
+
+    return payload
 
 
 # =====================================================
@@ -113,11 +140,13 @@ def send_telegram(message):
 def get_exchange():
 
     exchange = ccxt.bybit({
+
         "enableRateLimit": True,
         "timeout": 30000,
         "hostname": BYBIT_HOSTNAME,
 
         "options": {
+
             "defaultType": "swap",
             "defaultSubType": "linear",
             "defaultSettle": "USDT",
@@ -132,11 +161,15 @@ def get_exchange():
         f"Connecting to Bybit using api.{BYBIT_HOSTNAME}..."
     )
 
-    print("Loading USDT linear perpetual markets...")
+    print(
+        "Loading USDT linear perpetual markets..."
+    )
 
     exchange.load_markets()
 
-    print("BYBIT CONNECTION SUCCESSFUL.")
+    print(
+        "BYBIT CONNECTION SUCCESSFUL."
+    )
 
     return exchange
 
@@ -156,9 +189,15 @@ def is_rate_limit_error(exc):
     )
 
 
-def fetch_ohlcv_with_retry(exchange, symbol, limit):
+def fetch_ohlcv_with_retry(
+    exchange,
+    symbol,
+    limit
+):
 
-    for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+    for attempt in range(
+        MAX_RATE_LIMIT_RETRIES + 1
+    ):
 
         try:
 
@@ -225,7 +264,7 @@ def fetch_frame(exchange, symbol):
         OHLCV_LIMIT,
     )
 
-    if not rows or len(rows) < 260:
+    if not rows:
         return None
 
     frame = pd.DataFrame(
@@ -240,8 +279,21 @@ def fetch_frame(exchange, symbol):
         ],
     )
 
-    # Ignore the currently forming candle.
-    frame = frame.iloc[:-1].reset_index(drop=True)
+    if len(frame) < 260:
+        return None
+
+    # Exclude unfinished candles.
+
+    timeframe_ms = (
+        exchange.parse_timeframe(TIMEFRAME) * 1000
+    )
+
+    current_time_ms = exchange.milliseconds()
+
+    frame = frame[
+        frame["timestamp"] + timeframe_ms
+        <= current_time_ms
+    ].reset_index(drop=True)
 
     if len(frame) < 260:
         return None
@@ -258,13 +310,17 @@ def format_alert(signal):
     d = signal.details
 
     return (
+
         "🎯 FINAL SUPPORT ALERT\n\n"
 
         "Exchange: BYBIT\n"
+
         f"Pair: {signal.symbol}\n"
+
         f"Timeframe: {signal.timeframe}\n"
 
         f"Saved support: {signal.support:.12g}\n"
+
         f"Touch candle low: {signal.touch_price:.12g}\n\n"
 
         "PATTERN CONFIRMATION\n"
@@ -295,13 +351,23 @@ def scan_bybit():
 
     state = load_state()
 
-    alerted = set(state.get("alerted", []))
+    alerted = set(
+        state.get("alerted", [])
+    )
+
+    excluded_setup_keys = {
+        key.removeprefix("bybit:")
+        for key in alerted
+    }
 
     exchange = None
 
     found = 0
     errors = 0
     processed = 0
+    skipped = 0
+
+    skipped_symbols = []
 
     try:
 
@@ -318,14 +384,18 @@ def scan_bybit():
         )
 
         if not symbols:
+
             raise RuntimeError(
                 "No eligible Bybit USDT perpetual markets found."
             )
 
-        # Test actual candle access with retry.
+        # Test candle access.
+
         test_symbol = symbols[0]
 
-        print(f"\nTesting candle access: {test_symbol}")
+        print(
+            f"\nTesting candle access: {test_symbol}"
+        )
 
         test_rows = fetch_ohlcv_with_retry(
             exchange,
@@ -334,20 +404,34 @@ def scan_bybit():
         )
 
         if not test_rows or len(test_rows) < 260:
+
             raise RuntimeError(
                 "Bybit candle data test failed."
             )
 
-        print("BYBIT CANDLE DATA TEST PASSED.")
+        print(
+            "BYBIT CANDLE DATA TEST PASSED."
+        )
 
         # Full market scan.
-        for number, symbol in enumerate(symbols, start=1):
+
+        for number, symbol in enumerate(
+            symbols,
+            start=1
+        ):
 
             try:
 
-                frame = fetch_frame(exchange, symbol)
+                frame = fetch_frame(
+                    exchange,
+                    symbol
+                )
 
                 if frame is None:
+
+                    skipped += 1
+                    skipped_symbols.append(symbol)
+
                     continue
 
                 processed += 1
@@ -356,6 +440,7 @@ def scan_bybit():
                     frame,
                     symbol,
                     TIMEFRAME,
+                    excluded_setup_keys=excluded_setup_keys,
                 )
 
                 if signal:
@@ -364,10 +449,7 @@ def scan_bybit():
                         f"bybit:{signal.setup_key}"
                     )
 
-                    if (
-                        alert_key in alerted
-                        or signal.setup_key in alerted
-                    ):
+                    if alert_key in alerted:
 
                         print(
                             f"DUPLICATE SUPPRESSED: {symbol}"
@@ -381,7 +463,13 @@ def scan_bybit():
 
                         alerted.add(alert_key)
 
-                        state["alerted"] = sorted(alerted)
+                        excluded_setup_keys.add(
+                            signal.setup_key
+                        )
+
+                        state["alerted"] = sorted(
+                            alerted
+                        )
 
                         save_state(state)
 
@@ -401,7 +489,11 @@ def scan_bybit():
                     f"{type(exc).__name__}: {exc}"
                 )
 
-            time.sleep(PAIR_DELAY_SECONDS)
+            finally:
+
+                time.sleep(
+                    PAIR_DELAY_SECONDS
+                )
 
             if number % 50 == 0:
 
@@ -419,12 +511,36 @@ def scan_bybit():
         print("BYBIT SCAN COMPLETE")
         print("=" * 50)
 
-        print(f"Eligible pairs: {len(symbols)}")
-        print(f"Pairs with sufficient candles: {processed}")
-        print(f"New alerts: {found}")
-        print(f"Pair errors: {errors}")
+        print(
+            f"Eligible pairs: {len(symbols)}"
+        )
 
-        print("\nBYBIT SCAN COMPLETED SUCCESSFULLY.")
+        print(
+            f"Pairs with sufficient candles: {processed}"
+        )
+
+        print(
+            f"Pairs skipped: {skipped}"
+        )
+
+        print(
+            f"Pair errors: {errors}"
+        )
+
+        print(
+            f"New alerts: {found}"
+        )
+
+        if skipped_symbols:
+
+            print(
+                "Skipped pairs: "
+                + ", ".join(skipped_symbols)
+            )
+
+        print(
+            "\nBYBIT SCAN COMPLETED SUCCESSFULLY."
+        )
 
     finally:
 
@@ -432,6 +548,7 @@ def scan_bybit():
 
             try:
                 exchange.close()
+
             except Exception:
                 pass
 
@@ -450,6 +567,7 @@ def main():
     print(f"API domain: api.{BYBIT_HOSTNAME}")
     print(f"Timeframe: {TIMEFRAME}")
     print(f"OHLCV limit: {OHLCV_LIMIT}")
+
     print(
         f"Delay between scans: {SCAN_INTERVAL_SECONDS} seconds"
     )
@@ -463,15 +581,20 @@ def main():
         except Exception as exc:
 
             print("\nSCANNER CYCLE FAILED:")
-            print(f"{type(exc).__name__}: {exc}")
+            print(
+                f"{type(exc).__name__}: {exc}"
+            )
 
         print(
             f"\nNext scan starts in "
             f"{SCAN_INTERVAL_SECONDS} seconds."
         )
 
-        time.sleep(SCAN_INTERVAL_SECONDS)
+        time.sleep(
+            SCAN_INTERVAL_SECONDS
+        )
 
 
 if __name__ == "__main__":
+
     main()
