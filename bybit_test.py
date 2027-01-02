@@ -1,22 +1,44 @@
-import urllib.request
-import urllib.error
 
-endpoints = [
-    "https://api.bybit.com/v5/market/time",
-    "https://api.bytick.com/v5/market/time",
-]
+import ccxt
+import traceback
 
-for url in endpoints:
-    print(f"\nTesting: {url}", flush=True)
+print("BYBIT MARKET DATA TEST", flush=True)
 
-    try:
-        with urllib.request.urlopen(url, timeout=20) as response:
-            print("HTTP status:", response.status, flush=True)
-            print("Response:", response.read().decode()[:500], flush=True)
+try:
+    exchange = ccxt.bybit({
+        "enableRateLimit": True,
+        "options": {
+            "defaultType": "swap",
+        },
+    })
 
-    except urllib.error.HTTPError as error:
-        print("HTTP status:", error.code, flush=True)
-        print("Response:", error.read().decode()[:500], flush=True)
+    print("\nLoading Bybit markets...", flush=True)
+    markets = exchange.load_markets()
 
-    except Exception as error:
-        print("Connection error:", repr(error), flush=True)
+    usdt_markets = [
+        symbol for symbol, market in markets.items()
+        if market.get("swap") and market.get("quote") == "USDT"
+    ]
+
+    print("Total markets:", len(markets), flush=True)
+    print("USDT Futures markets:", len(usdt_markets), flush=True)
+    print("Sample markets:", usdt_markets[:10], flush=True)
+
+    print("\nFetching BTC/USDT Futures candles...", flush=True)
+    candles = exchange.fetch_ohlcv(
+        "BTC/USDT:USDT",
+        timeframe="1h",
+        limit=5
+    )
+
+    print("Candles received:", len(candles), flush=True)
+
+    for candle in candles:
+        print(candle, flush=True)
+
+    print("\nBYBIT TEST SUCCESSFUL", flush=True)
+
+except Exception as error:
+    print("\nBYBIT TEST FAILED:", repr(error), flush=True)
+    traceback.print_exc()
+
